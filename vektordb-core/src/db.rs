@@ -391,22 +391,48 @@ impl Db {
         }
         let base = self.store.len() as u64;
 
-        // Phase 1: append rows (+ WAL) sequentially to fix the id order.
+        // Phase 1: append rows (+ WAL) sequentially to fix the id order. The
+        // WAL batch is a synced begin marker, then the records unsynced, then
+        // one sync, so a returned Ok still means every row is durable. If the
+        // process or the machine dies before that last sync, recovery drops
+        // the whole batch, whatever order its pages reached the disk in.
+        let rows = batch.len() / dim;
+        if rows == 0 {
+            return Ok(base);
+        }
         let mut inserted = 0usize;
-        for row in batch.chunks_exact(dim) {
-            match self.insert_row_storage_only(row) {
-                Ok(id) => {
-                    debug_assert_eq!(id, base + inserted as u64);
-                    inserted += 1;
+        let mut failure = None;
+        {
+            let mut wal = self.wal.as_ref().map(|w| w.lock());
+            if let Some(wal) = wal.as_deref_mut() {
+                wal.begin_batch(rows, dim)?;
+            }
+            for row in batch.chunks_exact(dim) {
+                match self.insert_row_storage_only(wal.as_deref_mut(), row) {
+                    Ok(id) => {
+                        debug_assert_eq!(id, base + inserted as u64);
+                        inserted += 1;
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
                 }
-                Err(error) => {
-                    self.finish_batch(base, inserted);
-                    return Err(error);
+            }
+            // Also on failure: a short batch must poison the WAL so nothing
+            // is written inside its declared region.
+            if let Some(wal) = wal.as_deref_mut() {
+                let committed = wal.commit();
+                if failure.is_none() {
+                    failure = committed.err();
                 }
             }
         }
         self.finish_batch(base, inserted);
-        Ok(base)
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(base),
+        }
     }
 
     fn finish_batch(&self, base: u64, n: usize) {
@@ -430,13 +456,12 @@ impl Db {
         }
     }
 
-    fn insert_row_storage_only(&self, vector: &[f32]) -> Result<u64> {
-        match &self.wal {
+    fn insert_row_storage_only(&self, wal: Option<&mut Wal>, vector: &[f32]) -> Result<u64> {
+        match wal {
             Some(wal) => {
-                let mut wal = wal.lock();
                 wal.ensure_healthy()?;
                 let id = self.store.append(vector)?;
-                if let Err(write_error) = wal.append(&WalOp::Insert {
+                if let Err(write_error) = wal.append_unsynced(&WalOp::Insert {
                     id,
                     vector: vector.to_vec(),
                 }) {
@@ -1008,6 +1033,46 @@ mod tests {
             }
         }
         db.checkpoint().unwrap();
+    }
+
+    /// Two inserts, then one group-committed batch, with the WAL cut at
+    /// arbitrary byte offsets (a crash before the batch's final sync):
+    /// recovery keeps the inserts and either the whole batch or none of it.
+    #[test]
+    fn truncated_batch_wal_drops_the_whole_batch() {
+        let (dim, rows) = (8usize, 16usize);
+        let src = tempfile::tempdir().unwrap();
+        let batch: Vec<f32> = (2..2 + rows as u64).flat_map(|i| vec_for(i, dim)).collect();
+        let before_batch = {
+            let db = Db::open(src.path(), dim, DbOptions::default()).unwrap();
+            db.insert(&vec_for(0, dim)).unwrap();
+            db.insert(&vec_for(1, dim)).unwrap();
+            let len = std::fs::metadata(src.path().join("wal")).unwrap().len();
+            assert_eq!(db.add_batch(&batch).unwrap(), 2);
+            len
+        };
+        let wal_len = std::fs::metadata(src.path().join("wal")).unwrap().len();
+        for cut in (before_batch..=wal_len).step_by(5).chain([wal_len - 1, wal_len]) {
+            let dir = tempfile::tempdir().unwrap();
+            for entry in std::fs::read_dir(src.path()).unwrap() {
+                let entry = entry.unwrap();
+                std::fs::copy(entry.path(), dir.path().join(entry.file_name())).unwrap();
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(dir.path().join("wal"))
+                .unwrap()
+                .set_len(cut)
+                .unwrap();
+            let db = Db::open(dir.path(), dim, DbOptions::default()).unwrap();
+            let kept = if cut == wal_len { 2 + rows } else { 2 };
+            assert_eq!(db.len(), kept, "cut at {cut}");
+            for id in 0..kept as u64 {
+                assert_eq!(db.get(id).unwrap(), vec_for(id, dim).as_slice());
+            }
+            // The log stays usable after dropping the batch.
+            assert_eq!(db.add_batch(&batch).unwrap(), kept as u64);
+        }
     }
 
     #[test]
