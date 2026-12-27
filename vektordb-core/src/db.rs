@@ -393,10 +393,10 @@ impl Db {
 
         // Phase 1: append rows (+ WAL) sequentially to fix the id order. The
         // WAL records are written unsynced and made durable by one sync at the
-        // end, so a returned Ok still means every row is durable. A crash
-        // before that sync leaves a prefix of the batch (or none of it) in the
-        // log, exactly like a crash between two single inserts; recovery
-        // treats an incomplete tail as torn.
+        // end, so a returned Ok still means every row is durable. A process
+        // crash before that sync leaves a prefix of the batch, which recovery
+        // keeps. After a power loss the unsynced frames may reach the disk out
+        // of order; recovery then reports corruption and refuses to open.
         let mut inserted = 0usize;
         let mut failure = None;
         {
