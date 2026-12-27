@@ -136,6 +136,14 @@ impl Wal {
     /// Append one record. Returns its LSN after the configured sync — once
     /// this returns under `SyncPolicy::Always`, the record is durable.
     pub fn append(&mut self, op: &WalOp) -> Result<u64> {
+        let lsn = self.append_unsynced(op)?;
+        self.commit()?;
+        Ok(lsn)
+    }
+
+    /// Append one record without syncing. The record is *not* durable until a
+    /// later [`Wal::commit`] returns; used to group a batch under one sync.
+    pub fn append_unsynced(&mut self, op: &WalOp) -> Result<u64> {
         self.ensure_healthy()?;
         let lsn = self.next_lsn;
         let mut payload = Vec::with_capacity(64);
@@ -159,19 +167,27 @@ impl Wal {
         frame.extend_from_slice(&payload_len.to_le_bytes());
         frame.extend_from_slice(&crc.to_le_bytes());
         frame.extend_from_slice(&payload);
-        let written = self.file.write_all(&frame).and_then(|_| {
-            if self.policy == SyncPolicy::Always {
-                self.file.sync_data()
-            } else {
-                Ok(())
-            }
-        });
-        if let Err(e) = written {
+        if let Err(e) = self.file.write_all(&frame) {
             self.poisoned = true;
             return Err(e.into());
         }
         self.next_lsn += 1;
         Ok(lsn)
+    }
+
+    /// Make every record appended so far durable, if the policy asks for it
+    /// (`SyncPolicy::Always`): one `fdatasync` covers any number of
+    /// [`Wal::append_unsynced`] records.
+    pub fn commit(&mut self) -> Result<()> {
+        if self.policy != SyncPolicy::Always {
+            return Ok(());
+        }
+        self.ensure_healthy()?;
+        if let Err(e) = self.file.sync_data() {
+            self.poisoned = true;
+            return Err(e.into());
+        }
+        Ok(())
     }
 
     /// Discard all records (called after a checkpoint made them redundant).
@@ -314,6 +330,23 @@ mod tests {
             assert_eq!(*lsn, i as u64);
             assert_eq!(*o, op(i as u64));
         }
+    }
+
+    #[test]
+    fn grouped_records_replay_after_one_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal");
+        {
+            let (mut wal, _) = Wal::open(&path, SyncPolicy::Always).unwrap();
+            for i in 0..5 {
+                assert_eq!(wal.append_unsynced(&op(i)).unwrap(), i);
+            }
+            wal.commit().unwrap();
+        }
+        let (wal, records) = Wal::open(&path, SyncPolicy::Always).unwrap();
+        assert_eq!(wal.next_lsn(), 5);
+        assert_eq!(records.len(), 5);
+        assert_eq!(records[4].1, op(4));
     }
 
     #[test]
