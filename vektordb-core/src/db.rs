@@ -392,15 +392,21 @@ impl Db {
         let base = self.store.len() as u64;
 
         // Phase 1: append rows (+ WAL) sequentially to fix the id order. The
-        // WAL records are written unsynced and made durable by one sync at the
-        // end, so a returned Ok still means every row is durable. A process
-        // crash before that sync leaves a prefix of the batch, which recovery
-        // keeps. After a power loss the unsynced frames may reach the disk out
-        // of order; recovery then reports corruption and refuses to open.
+        // WAL batch is a synced begin marker, then the records unsynced, then
+        // one sync, so a returned Ok still means every row is durable. If the
+        // process or the machine dies before that last sync, recovery drops
+        // the whole batch, whatever order its pages reached the disk in.
+        let rows = batch.len() / dim;
+        if rows == 0 {
+            return Ok(base);
+        }
         let mut inserted = 0usize;
         let mut failure = None;
         {
             let mut wal = self.wal.as_ref().map(|w| w.lock());
+            if let Some(wal) = wal.as_deref_mut() {
+                wal.begin_batch(rows, dim)?;
+            }
             for row in batch.chunks_exact(dim) {
                 match self.insert_row_storage_only(wal.as_deref_mut(), row) {
                     Ok(id) => {
@@ -413,9 +419,12 @@ impl Db {
                     }
                 }
             }
-            if failure.is_none() && inserted > 0 {
-                if let Some(wal) = wal.as_deref_mut() {
-                    failure = wal.commit().err();
+            // Also on failure: a short batch must poison the WAL so nothing
+            // is written inside its declared region.
+            if let Some(wal) = wal.as_deref_mut() {
+                let committed = wal.commit();
+                if failure.is_none() {
+                    failure = committed.err();
                 }
             }
         }
@@ -1026,22 +1035,24 @@ mod tests {
         db.checkpoint().unwrap();
     }
 
-    /// One group-committed batch, with the WAL cut at arbitrary byte offsets
-    /// (a crash before the batch's single sync): recovery must keep exactly
-    /// the whole records before the cut, in order, and nothing after it.
+    /// Two inserts, then one group-committed batch, with the WAL cut at
+    /// arbitrary byte offsets (a crash before the batch's final sync):
+    /// recovery keeps the inserts and either the whole batch or none of it.
     #[test]
-    fn truncated_batch_wal_recovers_a_valid_prefix() {
+    fn truncated_batch_wal_drops_the_whole_batch() {
         let (dim, rows) = (8usize, 16usize);
         let src = tempfile::tempdir().unwrap();
-        let batch: Vec<f32> = (0..rows as u64).flat_map(|i| vec_for(i, dim)).collect();
-        {
+        let batch: Vec<f32> = (2..2 + rows as u64).flat_map(|i| vec_for(i, dim)).collect();
+        let before_batch = {
             let db = Db::open(src.path(), dim, DbOptions::default()).unwrap();
-            assert_eq!(db.add_batch(&batch).unwrap(), 0);
-        }
+            db.insert(&vec_for(0, dim)).unwrap();
+            db.insert(&vec_for(1, dim)).unwrap();
+            let len = std::fs::metadata(src.path().join("wal")).unwrap().len();
+            assert_eq!(db.add_batch(&batch).unwrap(), 2);
+            len
+        };
         let wal_len = std::fs::metadata(src.path().join("wal")).unwrap().len();
-        let record = wal_len / rows as u64;
-        assert_eq!(record * rows as u64, wal_len);
-        for cut in (0..=wal_len).step_by(5).chain([wal_len - 1, wal_len]) {
+        for cut in (before_batch..=wal_len).step_by(5).chain([wal_len - 1, wal_len]) {
             let dir = tempfile::tempdir().unwrap();
             for entry in std::fs::read_dir(src.path()).unwrap() {
                 let entry = entry.unwrap();
@@ -1054,11 +1065,13 @@ mod tests {
                 .set_len(cut)
                 .unwrap();
             let db = Db::open(dir.path(), dim, DbOptions::default()).unwrap();
-            let kept = (cut / record) as usize;
+            let kept = if cut == wal_len { 2 + rows } else { 2 };
             assert_eq!(db.len(), kept, "cut at {cut}");
             for id in 0..kept as u64 {
-                assert_eq!(db.get(id).unwrap(), &batch[id as usize * dim..][..dim]);
+                assert_eq!(db.get(id).unwrap(), vec_for(id, dim).as_slice());
             }
+            // The log stays usable after dropping the batch.
+            assert_eq!(db.add_batch(&batch).unwrap(), kept as u64);
         }
     }
 
